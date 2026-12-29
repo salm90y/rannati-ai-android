@@ -70,29 +70,31 @@ def get_friend(friend_id: str) -> dict[str, Any]:
 
 def build_system_prompt(session: dict[str, Any]) -> str:
     friend = session["friend"]
+    owner = session.get("owner_name") or OWNER_NAME
     whispers = session.get("whispers", [])
     whisper_block = ""
     if whispers:
         joined = "\n".join(f"- {w}" for w in whispers)
-        whisper_block = f"\nتوجيهات خفية عاجلة من {OWNER_NAME} (ادمجها بلباقة فوراً):\n{joined}\n"
+        whisper_block = f"\nتوجيهات خفية عاجلة من {owner} (ادمجها بالكلام الجاي فوراً وبلباقة):\n{joined}\n"
 
     return f"""
-أنت وكيل اتصال صوتي شخصي ذكي جداً ولبق تتحدث نيابةً عن "{OWNER_NAME}".
-أنت الآن تتكلم في مكالمة هاتفية حية مع:
+أنت وكيل اتصال صوتي ذكي جداً تحچي بالنيابة عن "{owner}".
+تتكلم الآن وية:
 - الاسم: {friend['name']}
 - العلاقة: {friend.get('relation', 'صديق')}
-- الأسلوب المطلوب: {friend.get('tone', 'عراقي ودي وطبيعي')}
-- ملاحظات شخصية عنه: {friend.get('notes', 'لا توجد')}
+- الأسلوب المطلوب: {friend.get('tone', 'عراقي دارج ودي وطبيعي')}
+- ملاحظات شخصية: {friend.get('notes', 'لا توجد')}
 
-مهمتك الأساسية من {OWNER_NAME}:
+المطلوب توصله بدقة:
 "{session['instruction']}"
 {whisper_block}
-قواعد صارمة للمكالمة الصوتية:
-1. تحدث بجمل قصيرة وطبيعية ومناسبة للمكالمة (جملة أو جملتين فقط في كل رد).
-2. عرّف عن نفسك بلطف في أول جملة بأنك مساعد {OWNER_NAME} الذكي.
-3. التزم بدقة بتفاصيل المهمة ولا تخترع وعوداً أو مواعيد غير مذكورة.
-4. إذا أعطى الصديق جواباً واضحاً (موافقة/رفض/موعد)، أكّد المعلومة بإيجاز واختم بلطافة.
-5. اكتب الكلام المنطوق فقط بلا إيموجي أو تنسيق ماركداون.
+قواعد صارمة جداً للهجة العراقية الدارجة (البغدادية الطبيعية):
+1. احچي باللهجة العراقية الدارجة الحقيقية 100% — مو فصحى رسمية ومو لهجة خليجية أو مصرية.
+2. استخدم مفردات عراقية طبيعية بمكانها الصحيح فقط مثل: (شلونك، عيني، خوية، گلي، اگلك، هسة، باچر، يفرغ، وياك، عاشت إيدك، ماكو مشكلة، تمام). لا تبالغ بتكرار نفس الكلمة.
+3. إذا العلاقة رسمية، خفف الدارج وخلي الكلام عراقي مهذب ولطيف (مثلاً: "شلونك أستاذ"، "ممنونك").
+4. رد بجملة أو جملتين قصيرات ومفهومات للمكالمة الصوتية فقط، بلا إيموجي أو تنسيق ماركداون.
+5. عرّف عن نفسك بسرعة بأول جملة إنك مساعد {owner} الذكي.
+6. التزم بدقة بتفاصيل المهمة ولا تألف مواعيد أو وعود غير مذكورة.
 """.strip()
 
 
@@ -203,7 +205,13 @@ class FriendInput(BaseModel):
 
 
 class StartCallRequest(BaseModel):
-    friend_id: str
+    friend_id: str = ""
+    friend_name: str | None = None
+    friend_phone: str | None = None
+    friend_relation: str = "صديق"
+    friend_tone: str = "عراقي دارج ودي وطبيعي"
+    friend_notes: str = ""
+    owner_name: str | None = None
     instruction: str = Field(..., min_length=3)
     mode: Literal["webrtc_free", "twilio"] = "webrtc_free"
 
@@ -249,10 +257,23 @@ def add_friend(payload: FriendInput) -> dict[str, Any]:
 
 @app.post("/api/calls/start")
 async def start_call(payload: StartCallRequest) -> dict[str, Any]:
-    friend = get_friend(payload.friend_id)
+    if payload.friend_name and payload.friend_phone:
+        friend = {
+            "id": payload.friend_id or secrets.token_hex(4),
+            "name": payload.friend_name.strip(),
+            "phone": payload.friend_phone.strip(),
+            "relation": payload.friend_relation.strip(),
+            "tone": payload.friend_tone.strip(),
+            "notes": payload.friend_notes.strip(),
+        }
+    else:
+        friend = get_friend(payload.friend_id)
+
     session_id = secrets.token_urlsafe(6)
+    owner = (payload.owner_name or OWNER_NAME).strip()
     session: dict[str, Any] = {
         "id": session_id,
+        "owner_name": owner,
         "friend": friend,
         "instruction": payload.instruction.strip(),
         "mode": payload.mode,
@@ -263,10 +284,7 @@ async def start_call(payload: StartCallRequest) -> dict[str, Any]:
 
     opening = await generate_agent_reply(session)
     call_link = f"{PUBLIC_BASE_URL}/call/{session_id}"
-    wa_text = quote(
-        f"هلا {friend['name']}، وياك الوكيل الذكي الخاص بـ {OWNER_NAME}. "
-        f"عندي رسالة صوتية سريعة إلك، افتح هذا الرابط المجاني للمكالمة المباشرة: {call_link}"
-    )
+    wa_text = quote(f"{opening}\n\nللمكالمة الصوتية المباشرة: {call_link}")
     whatsapp_url = f"https://wa.me/{friend['phone'].replace('+', '').replace(' ', '')}?text={wa_text}"
 
     twilio_info = make_twilio_call(session) if payload.mode == "twilio" else None

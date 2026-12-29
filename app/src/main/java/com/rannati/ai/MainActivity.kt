@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.ContactsContract
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.widget.Toast
@@ -47,6 +48,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -61,6 +64,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -140,11 +144,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            val langResult = tts?.setLanguage(Locale("ar", "SA"))
-            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-                tts?.setLanguage(Locale("ar"))
+            val iqResult = tts?.setLanguage(Locale("ar", "IQ"))
+            if (iqResult == TextToSpeech.LANG_MISSING_DATA || iqResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                val saResult = tts?.setLanguage(Locale("ar", "SA"))
+                if (saResult == TextToSpeech.LANG_MISSING_DATA || saResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    tts?.setLanguage(Locale("ar"))
+                }
             }
-            tts?.setSpeechRate(1.0f)
+            tts?.setSpeechRate(0.98f)
             ttsReady = true
         }
     }
@@ -186,6 +193,9 @@ private fun RannatiApp(
     var activeSessionId by remember { mutableStateOf("") }
     var activeCallLink by remember { mutableStateOf("") }
     var activeSource by remember { mutableStateOf("") }
+    var activeIsLiveAi by remember { mutableStateOf(false) }
+    var activeTwilioStatus by remember { mutableStateOf<String?>(null) }
+    var latestAgentMessage by remember { mutableStateOf("") }
     val liveMessages = remember { mutableStateListOf<ChatMessage>() }
     val activeWhispers = remember { mutableStateListOf<String>() }
 
@@ -193,6 +203,35 @@ private fun RannatiApp(
     var showAddFriendDialog by remember { mutableStateOf(false) }
 
     val selectedFriend = friends.firstOrNull { it.id == selectedFriendId } ?: friends.firstOrNull()
+
+    val contactPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val contactUri = result.data?.data ?: return@rememberLauncherForActivityResult
+            readPickedContact(context, contactUri)?.let { (name, rawPhone) ->
+                val normalized = normalizeIraqiPhone(rawPhone)
+                val existing = friends.firstOrNull { it.phone == normalized }
+                if (existing != null) {
+                    selectedFriendId = existing.id
+                    Toast.makeText(context, "تم اختيار ${existing.name}", Toast.LENGTH_SHORT).show()
+                } else {
+                    val created = Friend(
+                        id = "c_${System.currentTimeMillis()}",
+                        name = name,
+                        phone = normalized,
+                        relation = "صديق",
+                        tone = "عراقي دارج ودي وطبيعي",
+                        notes = "تم الاستيراد من جهات الاتصال"
+                    )
+                    friends.add(0, created)
+                    storage.saveFriends(friends.toList())
+                    selectedFriendId = created.id
+                    Toast.makeText(context, "تمت إضافة $name ($normalized)", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
 
     val voiceLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -206,11 +245,19 @@ private fun RannatiApp(
         }
     }
 
+    fun pickRealContact() {
+        val intent = Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI)
+        runCatching { contactPickerLauncher.launch(intent) }
+            .onFailure {
+                Toast.makeText(context, "تعذر فتح جهات الاتصال", Toast.LENGTH_SHORT).show()
+            }
+    }
+
     fun launchVoiceInput() {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-IQ")
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "تحدث بالأمر الذي تريده من الوكيل...")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "گول للوكيل شنو تريد يوصل لصديقك...")
         }
         runCatching { voiceLauncher.launch(intent) }
             .onFailure {
@@ -233,6 +280,9 @@ private fun RannatiApp(
             activeSessionId = result.sessionId
             activeCallLink = result.callLink
             activeSource = result.source
+            activeIsLiveAi = result.isLiveAi
+            activeTwilioStatus = result.twilioStatus
+            latestAgentMessage = result.openingLine
             isCallActive = true
             liveMessages.add(ChatMessage(MessageRole.AGENT, result.openingLine))
             onSpeak(result.openingLine)
@@ -248,7 +298,7 @@ private fun RannatiApp(
         liveMessages.add(ChatMessage(MessageRole.FRIEND, replyInput))
         scope.launch {
             isBusy = true
-            val agentReply = AiService.generateReply(
+            val (agentReply, isLive) = AiService.generateReply(
                 sessionId = activeSessionId,
                 friend = friend,
                 instruction = instruction.trim(),
@@ -257,6 +307,8 @@ private fun RannatiApp(
                 whispers = activeWhispers.toList(),
                 settings = settings
             )
+            activeIsLiveAi = isLive
+            latestAgentMessage = agentReply
             liveMessages.add(ChatMessage(MessageRole.AGENT, agentReply))
             onSpeak(agentReply)
             isBusy = false
@@ -270,7 +322,7 @@ private fun RannatiApp(
         activeWhispers.add(note)
         liveMessages.add(ChatMessage(MessageRole.WHISPER, note))
         scope.launch { AiService.pushWhisper(activeSessionId, note, settings) }
-        Toast.makeText(context, "تم إرسال الهمس الخفي للوكيل", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "وصل الهمس الخفي للوكيل", Toast.LENGTH_SHORT).show()
     }
 
     fun endAndSummarize() {
@@ -278,8 +330,8 @@ private fun RannatiApp(
         if (liveMessages.isEmpty()) return
         val friendText = liveMessages.filter { it.role == MessageRole.FRIEND }.joinToString(" ") { it.text }
         val status = when {
-            Regex("تمام|موافق|نعم|أكيد|ممتاز|جاي|ماشي").containsMatchIn(friendText) -> "موافق ومؤكد"
-            Regex("آسف|مشغول|باجر|ما أكدر|ما اقدر|لا").containsMatchIn(friendText) -> "اعتذار / موعد بديل"
+            Regex("تمام|موافق|نعم|أكيد|ممتاز|جاي|ماشي|اوك").containsMatchIn(friendText) -> "موافق ومؤكد"
+            Regex("آسف|مشغول|باجر|باچر|ما أكدر|ما اگدر|لا").containsMatchIn(friendText) -> "اعتذار / موعد بديل"
             else -> "قيد المتابعة"
         }
         val stamp = SimpleDateFormat("yyyy-MM-dd • HH:mm", Locale.getDefault()).format(Date())
@@ -353,8 +405,12 @@ private fun RannatiApp(
                     isBusy = isBusy,
                     activeCallLink = activeCallLink,
                     activeSource = activeSource,
+                    activeIsLiveAi = activeIsLiveAi,
+                    activeTwilioStatus = activeTwilioStatus,
                     messages = liveMessages,
                     onSelectFriend = { selectedFriendId = it.id },
+                    onPickContact = { pickRealContact() },
+                    onOpenSettings = { selectedTab = 3 },
                     onModeChange = { callMode = it },
                     onInstructionChange = { instruction = it },
                     onFriendReplyChange = { friendReplyText = it },
@@ -369,15 +425,18 @@ private fun RannatiApp(
                     onEndCall = { endAndSummarize() },
                     onShareWhatsApp = {
                         selectedFriend?.let { f ->
-                            val first = f.name.substringBefore(" ")
-                            val inviteMsg = "هلا $first، وياك الوكيل الذكي الخاص بـ ${settings.ownerName}. " +
-                                "عندي رسالة صوتية سريعة إلك، افتح هذا الرابط المجاني للمكالمة المباشرة: $activeCallLink"
-                            openWhatsApp(context, f.phone, inviteMsg)
+                            val msg = buildString {
+                                append(latestAgentMessage.ifBlank { instruction.trim() })
+                                if (activeCallLink.isNotBlank()) {
+                                    append("\n\nللمكالمة الصوتية المباشرة: $activeCallLink")
+                                }
+                            }
+                            openWhatsApp(context, f.phone, msg)
                         }
                     },
-                    onCopyLink = {
-                        copyText(context, activeCallLink)
-                        Toast.makeText(context, "تم نسخ رابط المكالمة المجاني", Toast.LENGTH_SHORT).show()
+                    onCopyMessage = {
+                        copyText(context, latestAgentMessage.ifBlank { activeCallLink })
+                        Toast.makeText(context, "تم النسخ", Toast.LENGTH_SHORT).show()
                     },
                     onDirectDial = {
                         selectedFriend?.let { f ->
@@ -389,6 +448,7 @@ private fun RannatiApp(
 
                 1 -> FriendsScreen(
                     friends = friends,
+                    onPickContact = { pickRealContact() },
                     onDelete = { friend ->
                         friends.remove(friend)
                         storage.saveFriends(friends.toList())
@@ -425,7 +485,7 @@ private fun RannatiApp(
         AddFriendDialog(
             onDismiss = { showAddFriendDialog = false },
             onAdd = { newFriend ->
-                friends.add(newFriend)
+                friends.add(0, newFriend)
                 storage.saveFriends(friends.toList())
                 selectedFriendId = newFriend.id
                 showAddFriendDialog = false
@@ -445,7 +505,7 @@ private fun RannatiApp(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SummaryRow("الصديق", rec.friendName)
+                    SummaryRow("الصديق", "${rec.friendName} (${rec.friendPhone})")
                     SummaryRow("النتيجة", rec.status)
                     SummaryRow("الوضع", rec.modeLabel)
                     SummaryRow("الهمسات الخفية", "${rec.whispersCount}")
@@ -453,9 +513,7 @@ private fun RannatiApp(
                 }
             },
             confirmButton = {
-                Button(onClick = { summaryRecord = null }) {
-                    Text("ممتاز")
-                }
+                Button(onClick = { summaryRecord = null }) { Text("تمام") }
             }
         )
     }
@@ -474,8 +532,12 @@ private fun CallScreen(
     isBusy: Boolean,
     activeCallLink: String,
     activeSource: String,
+    activeIsLiveAi: Boolean,
+    activeTwilioStatus: String?,
     messages: List<ChatMessage>,
     onSelectFriend: (Friend) -> Unit,
+    onPickContact: () -> Unit,
+    onOpenSettings: () -> Unit,
     onModeChange: (CallMode) -> Unit,
     onInstructionChange: (String) -> Unit,
     onFriendReplyChange: (String) -> Unit,
@@ -487,9 +549,10 @@ private fun CallScreen(
     onSendWhisper: () -> Unit,
     onEndCall: () -> Unit,
     onShareWhatsApp: () -> Unit,
-    onCopyLink: () -> Unit,
+    onCopyMessage: () -> Unit,
     onDirectDial: () -> Unit
 ) {
+    val hasGemini = settings.geminiApiKey.isNotBlank() || settings.backendUrl.isNotBlank()
     val pulseTransition = rememberInfiniteTransition(label = "pulse")
     val pulseScale by pulseTransition.animateFloat(
         initialValue = 1f,
@@ -536,22 +599,26 @@ private fun CallScreen(
                                     .size(10.dp)
                                     .scale(if (isCallActive) pulseScale else 1f)
                                     .clip(CircleShape)
-                                    .background(if (isCallActive) EmeraldPrimary else MaterialTheme.colorScheme.tertiary)
+                                    .background(if (hasGemini) EmeraldPrimary else MaterialTheme.colorScheme.tertiary)
                             )
                             Text(
-                                text = if (isCallActive) "مكالمة نشطة • $activeSource" else "رَنّتي الذكية جاهزة",
+                                text = when {
+                                    isCallActive -> activeSource
+                                    hasGemini -> "Gemini العراقي جاهز"
+                                    else -> "بحاجة لمفتاح Gemini للتفعيل الحقيقي"
+                                },
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
+                                color = if (hasGemini) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
                         Text(
-                            text = "وكيل الاتصال الذكي",
+                            text = "رَنّتي الذكية v2",
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "كلّم أصدقاءك بدقة وذكاء مع ميزة الهمس الخفي",
+                            text = "لهجة عراقية دارجة دقيقة • واتساب + Twilio + جهات الاتصال",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -568,6 +635,34 @@ private fun CallScreen(
                             imageVector = if (settings.voiceEnabled) Icons.Rounded.VolumeUp else Icons.Rounded.VolumeOff,
                             contentDescription = "تبديل الصوت",
                             tint = if (settings.voiceEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        // Activation banner if Gemini not connected yet
+        if (!hasGemini) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenSettings() }
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("التفعيل الحقيقي يحتاج مفتاح Gemini مجاني", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text(
+                            "اضغط هنا لإضافة مفتاحك المجاني حتى يحچي الوكيل باللهجة العراقية الدارجة الحقيقية بدقة عالية.",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -605,13 +700,24 @@ private fun CallScreen(
             }
         }
 
-        // Friend DNA Selector
+        // Real Friend DNA Selector + Contacts Picker
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "اختر الصديق (Friend DNA)",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "اختر الصديق (أرقام حقيقية)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                TextButton(onClick = onPickContact, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Icon(Icons.Rounded.Contacts, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("من جهات الاتصال", fontSize = 12.sp)
+                }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -633,7 +739,7 @@ private fun CallScreen(
                         Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                             Text(friend.name, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                             Text(
-                                friend.tone,
+                                friend.phone,
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1
@@ -676,7 +782,7 @@ private fun CallScreen(
                     shape = RoundedCornerShape(14.dp),
                     placeholder = {
                         Text(
-                            "مثال: اسأله إذا يفرغ اليوم الساعة 8 بالليل نطلع نكعد بالمقهى القريب.",
+                            "مثال: گله إذا يفرغ اليوم بالـ 8 بالليل نطلع نكعد بالمقهى، وخل يگلي الأكيد.",
                             fontSize = 12.sp
                         )
                     }
@@ -692,8 +798,8 @@ private fun CallScreen(
                     PresetChip("تذكير لطيف") {
                         onInstructionChange("ذكره بلطافة بموضوع الملف اللي اتفقنا عليه البارحة واسأله شوكت يرسله.")
                     }
-                    PresetChip("تهنئة ذكية") {
-                        onInstructionChange("باركله على الإنجاز الجديد باسمي واسأله إذا نحتفل سوية نهاية الأسبوع.")
+                    PresetChip("تهنئة عراقية") {
+                        onInstructionChange("باركله على الإنجاز الجديد باسمي واسأله شوكت نحتفل سوية.")
                     }
                 }
 
@@ -718,7 +824,11 @@ private fun CallScreen(
                         } else {
                             Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("ابدأ المكالمة الذكية", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text(
+                                if (callMode == CallMode.TWILIO) "اتصال Twilio حقيقي" else "تجهيز الرسالة / المكالمة",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
                         }
                     }
 
@@ -759,13 +869,22 @@ private fun CallScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("الحوار الحي", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            IconButton(onClick = onCopyLink, modifier = Modifier.size(34.dp)) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = "نسخ الرابط", modifier = Modifier.size(18.dp))
-                            }
-                            IconButton(onClick = onShareWhatsApp, modifier = Modifier.size(34.dp)) {
-                                Icon(Icons.Rounded.Share, contentDescription = "إرسال واتساب", modifier = Modifier.size(18.dp), tint = EmeraldPrimary)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(
+                                if (activeIsLiveAi) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = if (activeIsLiveAi) EmeraldPrimary else MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                if (activeIsLiveAi) "رد حقيقي من Gemini (عراقي)" else "وضع تجريبي محلي",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                        }
+                        Row {
+                            IconButton(onClick = onCopyMessage, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = "نسخ", modifier = Modifier.size(18.dp))
                             }
                             IconButton(onClick = onDirectDial, modifier = Modifier.size(34.dp)) {
                                 Icon(Icons.Rounded.PhoneInTalk, contentDescription = "اتصال هاتفي", modifier = Modifier.size(18.dp))
@@ -773,20 +892,18 @@ private fun CallScreen(
                         }
                     }
 
-                    if (activeCallLink.isNotBlank()) {
+                    activeTwilioStatus?.let { statusMsg ->
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant
                         ) {
                             Text(
-                                text = "رابط الدعوة المجاني: $activeCallLink",
+                                text = statusMsg,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                                 fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -795,6 +912,37 @@ private fun CallScreen(
                         messages.forEach { msg ->
                             MessageBubble(msg, selectedFriend?.name ?: "الصديق")
                         }
+                    }
+
+                    // Primary Real Action: Send directly to Friend's WhatsApp
+                    Button(
+                        onClick = onShareWhatsApp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF16A34A),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "إرسال كلام الوكيل مباشرة لواتساب ${selectedFriend?.name?.substringBefore(" ") ?: ""}",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    if (activeCallLink.isNotBlank()) {
+                        Text(
+                            text = "رابط المكالمة الصوتية الحية: $activeCallLink",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
 
                     // Whisper Mode Bar
@@ -842,7 +990,7 @@ private fun CallScreen(
                             modifier = Modifier.weight(1f),
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
-                            placeholder = { Text("محاكاة رد الصديق...", fontSize = 12.sp) }
+                            placeholder = { Text("اكتب رد صديقك لتوليد الرد العراقي التالي...", fontSize = 12.sp) }
                         )
                         Button(
                             onClick = { onSendFriendReply(null) },
@@ -858,9 +1006,9 @@ private fun CallScreen(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        PresetChip("موافق وأنا جاي") { onSendFriendReply("تمام الساعة 8 ممتاز وأنا جاي!") }
+                        PresetChip("تمام وأنا جاي") { onSendFriendReply("تمام الساعة 8 ممتاز وأنا جاي!") }
                         PresetChip("مشغول اليوم") { onSendFriendReply("آسف اليوم مشغول، نكدر نخليها باجر؟") }
-                        PresetChip("راح أتأكد وأرد") { onSendFriendReply("تمام بس خليني أتأكد بعد ساعة وأردلكم خبر.") }
+                        PresetChip("أتأكد وأردلك") { onSendFriendReply("تمام بس خليني أتأكد بعد ساعة وأردلكم خبر.") }
                     }
                 }
             }
@@ -871,6 +1019,7 @@ private fun CallScreen(
 @Composable
 private fun FriendsScreen(
     friends: List<Friend>,
+    onPickContact: () -> Unit,
     onDelete: (Friend) -> Unit,
     onCallNow: (Friend) -> Unit
 ) {
@@ -880,13 +1029,22 @@ private fun FriendsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("قائمة الأصدقاء (Friend DNA)", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    "لكل صديق نبرة وملاحظات ذكية يتكيف معها وكيلك تلقائياً.",
+                    "استورد أرقام أصدقائك الحقيقية من الهاتف أو أضفها يدوياً.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                OutlinedButton(
+                    onClick = onPickContact,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Icon(Icons.Rounded.Contacts, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("استيراد رقم حقيقي من جهات الاتصال", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
             }
         }
 
@@ -950,7 +1108,7 @@ private fun FriendsScreen(
                     ) {
                         Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("ابدأ مكالمة ذكية", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("ابدأ تواصل ذكي", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1051,11 +1209,17 @@ private fun SettingsScreen(
     settings: AppSettings,
     onSave: (AppSettings) -> Unit
 ) {
+    val scope = rememberCoroutineScope()
     var ownerName by remember(settings.ownerName) { mutableStateOf(settings.ownerName) }
     var geminiKey by remember(settings.geminiApiKey) { mutableStateOf(settings.geminiApiKey) }
     var backendUrl by remember(settings.backendUrl) { mutableStateOf(settings.backendUrl) }
     var voiceEnabled by remember(settings.voiceEnabled) { mutableStateOf(settings.voiceEnabled) }
     var darkTheme by remember(settings.darkTheme) { mutableStateOf(settings.darkTheme) }
+
+    var testingGemini by remember { mutableStateOf(false) }
+    var geminiTestResult by remember { mutableStateOf<ConnectionCheckResult?>(null) }
+    var testingBackend by remember { mutableStateOf(false) }
+    var backendTestResult by remember { mutableStateOf<ConnectionCheckResult?>(null) }
 
     Column(
         modifier = Modifier
@@ -1064,7 +1228,7 @@ private fun SettingsScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text("الإعدادات والربط الذكي", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text("التفعيل الحقيقي والإعدادات", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
 
         Card(
             shape = RoundedCornerShape(20.dp),
@@ -1078,28 +1242,94 @@ private fun SettingsScreen(
                 OutlinedTextField(
                     value = ownerName,
                     onValueChange = { ownerName = it },
-                    label = { Text("اسمك (الذي يعرف به الوكيل نفسه)") },
+                    label = { Text("اسمك (اللي يعرّف به الوكيل نفسه)") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp)
                 )
+
                 OutlinedTextField(
                     value = geminiKey,
                     onValueChange = { geminiKey = it },
-                    label = { Text("مفتاح Gemini API (مجاني — للذكاء المباشر)") },
+                    label = { Text("مفتاح Gemini API (مجاني — للهجة العراقية الحقيقية)") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp)
                 )
+
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            testingGemini = true
+                            geminiTestResult = AiService.testGeminiKey(geminiKey)
+                            testingGemini = false
+                        }
+                    },
+                    enabled = !testingGemini,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    if (testingGemini) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text("اختبار مفتاح Gemini العراقي الآن", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                geminiTestResult?.let { res ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (res.ok) EmeraldPrimary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = res.message,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            fontSize = 12.sp,
+                            color = if (res.ok) EmeraldPrimary else MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+
                 OutlinedTextField(
                     value = backendUrl,
                     onValueChange = { backendUrl = it },
-                    label = { Text("رابط خادم رَنّتي / Twilio (اختياري)") },
+                    label = { Text("رابط خادم Twilio / المكالمة المباشرة (اختياري)") },
                     placeholder = { Text("https://your-tunnel.trycloudflare.com", fontSize = 11.sp) },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp)
                 )
+
+                if (backendUrl.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                testingBackend = true
+                                backendTestResult = AiService.testBackendUrl(backendUrl)
+                                testingBackend = false
+                            }
+                        },
+                        enabled = !testingBackend,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        if (testingBackend) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("اختبار اتصال الخادم و Twilio", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    backendTestResult?.let { res ->
+                        Text(
+                            text = res.message,
+                            fontSize = 12.sp,
+                            color = if (res.ok) EmeraldPrimary else MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1145,11 +1375,11 @@ private fun SettingsScreen(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("كيف يعمل التطبيق بأقصى ذكاء؟", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("معلومة صادقة ومهمة عن المكالمات:", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 Text(
-                    "• بدون أي إعدادات: يعمل بوضع الذكاء المحلي فوراً.\n" +
-                        "• مع مفتاح Gemini المجاني: يتصل مباشرة بـ Gemini 2.5 Flash لتوليد ردود دقيقة جداً.\n" +
-                        "• مع رابط الخادم (agent.py): يفعّل مكالمات Twilio التجريبية وروابط المتصفح المجانية.",
+                    "• واتساب لا يسمح بعمل مكالمات صوتية آلية بالذكاء الاصطناعي من حساب شخصي، لكن التطبيق يولّد الرسالة باللهجة العراقية ويرسلها مباشرة لمحادثة صديقك الحقيقية بضغطة واحدة.\n" +
+                        "• لا يوجد رقم هاتف مجاني حقيقي يتصل بكل أرقام العراق بلا قيود؛ Twilio Trial يعطيك رقماً أمريكياً تجريبياً مجانياً للأرقام الموثقة فقط.\n" +
+                        "• أضف مفتاح Gemini المجاني من (aistudio.google.com/apikey) ثم اضغط «اختبار» لتفعيل اللهجة العراقية الحقيقية.",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 19.sp
@@ -1217,17 +1447,22 @@ private fun AddFriendDialog(
     var name by remember { mutableStateOf("") }
     var phone by remember { mutableStateOf("") }
     var relation by remember { mutableStateOf("صديق") }
-    var tone by remember { mutableStateOf("عراقي ودي وطبيعي") }
+    var tone by remember { mutableStateOf("عراقي دارج ودي وطبيعي") }
     var notes by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
-        title = { Text("إضافة صديق جديد", fontWeight = FontWeight.Bold) },
+        title = { Text("إضافة رقم حقيقي", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("الاسم") }, singleLine = true)
-                OutlinedTextField(value = phone, onValueChange = { phone = it }, label = { Text("رقم الهاتف (+964...)") }, singleLine = true)
+                OutlinedTextField(
+                    value = phone,
+                    onValueChange = { phone = it },
+                    label = { Text("الرقم (077... أو +964...)") },
+                    singleLine = true
+                )
                 OutlinedTextField(value = relation, onValueChange = { relation = it }, label = { Text("العلاقة") }, singleLine = true)
                 OutlinedTextField(value = tone, onValueChange = { tone = it }, label = { Text("النبرة والأسلوب") }, singleLine = true)
                 OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("ملاحظة ذكية عنه") }, singleLine = true)
@@ -1241,9 +1476,9 @@ private fun AddFriendDialog(
                             Friend(
                                 id = "f_${System.currentTimeMillis()}",
                                 name = name.trim(),
-                                phone = phone.trim(),
+                                phone = normalizeIraqiPhone(phone),
                                 relation = relation.trim().ifBlank { "صديق" },
-                                tone = tone.trim().ifBlank { "عراقي ودي" },
+                                tone = tone.trim().ifBlank { "عراقي دارج ودي" },
                                 notes = notes.trim()
                             )
                         )
@@ -1299,8 +1534,35 @@ private fun SummaryRow(label: String, value: String) {
     }
 }
 
+private fun readPickedContact(context: Context, uri: Uri): Pair<String, String>? {
+    val projection = arrayOf(
+        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+        ContactsContract.CommonDataKinds.Phone.NUMBER
+    )
+    return runCatching {
+        context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val name = cursor.getString(0)?.trim().orEmpty().ifBlank { "صديق" }
+                val phone = cursor.getString(1)?.trim().orEmpty()
+                if (phone.isNotBlank()) name to phone else null
+            } else null
+        }
+    }.getOrNull()
+}
+
+private fun normalizeIraqiPhone(raw: String): String {
+    val digits = raw.replace(Regex("[^0-9+]"), "")
+    return when {
+        digits.startsWith("+") -> digits
+        digits.startsWith("00") -> "+${digits.drop(2)}"
+        digits.startsWith("964") -> "+$digits"
+        digits.startsWith("07") && digits.length >= 10 -> "+964${digits.drop(1)}"
+        else -> digits
+    }
+}
+
 private fun openWhatsApp(context: Context, phone: String, message: String) {
-    val cleanPhone = phone.replace("+", "").replace(" ", "")
+    val cleanPhone = normalizeIraqiPhone(phone).replace("+", "").replace(" ", "")
     val encoded = URLEncoder.encode(message, "UTF-8")
     val url = "https://wa.me/$cleanPhone?text=$encoded"
     val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
